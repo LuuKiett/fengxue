@@ -35,6 +35,8 @@ model Profile {
   fullDictionaryProgress FullDictionaryProgress[]
   tocfl8000Progress      Tocfl8000Progress[]
   textbookVocabProgress  TextbookVocabProgress[]
+  createdCustomTopics    CustomTopic[]
+  customTopicProgress    CustomTopicProgress[]
 
   @@map("profiles")
 }
@@ -426,4 +428,55 @@ model TextbookVocabProgress {
 
   @@unique([userId, lessonId, mode])
   @@map("textbook_vocab_progress")
+}
+
+// "Tự Học Từ Vựng" (/custom-topics, migration 0024): one row per Excel import.
+// Shared by every user (read-all RLS); only the creator may rename/delete.
+model CustomTopic {
+  id        String              @id @default(uuid()) @db.Uuid
+  createdBy String?             @map("created_by") @db.Uuid
+  name      String
+  createdAt DateTime            @default(now()) @map("created_at")
+  creator   Profile?            @relation(fields: [createdBy], references: [id], onDelete: SetNull)
+  words     CustomTopicWord[]
+  progress  CustomTopicProgress[]
+
+  @@map("custom_topics")
+}
+
+model CustomTopicWord {
+  id                String      @id @default(uuid()) @db.Uuid
+  topicId           String      @map("topic_id") @db.Uuid
+  hanzi             String
+  pinyin            String
+  vietnamese        String
+  note              String?
+  exampleHanzi      String?     @map("example_hanzi")
+  examplePinyin     String?     @map("example_pinyin")
+  exampleVietnamese String?     @map("example_vietnamese")
+  orderIndex        Int         @default(0) @map("order_index")
+  createdAt         DateTime    @default(now()) @map("created_at")
+  topic             CustomTopic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+
+  @@index([topicId])
+  @@map("custom_topic_words")
+}
+
+// Same shape/semantics as TopicVocabularyProgress (3 modes, Biết/Không Biết on the
+// flashcard row, Điền Từ Chưa Xong on the fill_in row), keyed by topic_id.
+model CustomTopicProgress {
+  id                   String      @id @default(uuid()) @db.Uuid
+  userId               String      @map("user_id") @db.Uuid
+  topicId              String      @map("topic_id") @db.Uuid
+  mode                 String
+  wordOrder            String[]    @default([]) @map("word_order") @db.Uuid
+  currentIndex         Int         @default(0) @map("current_index")
+  unknownWordIds       String[]    @default([]) @map("unknown_word_ids") @db.Uuid
+  unknownResolvedCount Int         @default(0) @map("unknown_resolved_count")
+  updatedAt            DateTime    @default(now()) @map("updated_at")
+  user                 Profile     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  topic                CustomTopic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, topicId, mode])
+  @@map("custom_topic_progress")
 }

@@ -19,6 +19,8 @@ export interface WordCardItem {
   hanViet?: string | null
   level?: string | null
   tocflBand?: number | null
+  // Free-text "Ghi chú" (only /custom-topics passes it, from the imported sheet).
+  note?: string | null
   examples: WordCardExample[]
 }
 
@@ -112,6 +114,13 @@ export default function WordCardList({ words, startIndex = 0 }: WordCardListProp
                       </span>
                     )}
                   </div>
+                )}
+
+                {w.note && (
+                  <p className="text-sm text-slate-600 bg-amber-50 border border-amber-100 rounded-2xl px-3 py-2">
+                    <span className="font-black text-amber-600">Ghi chú: </span>
+                    {w.note}
+                  </p>
                 )}
 
                 {w.examples.length > 0 ? (

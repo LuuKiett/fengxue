@@ -20,6 +20,7 @@ import {
   Award,
   BookOpenText,
   PenLine,
+  FileSpreadsheet,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -67,6 +68,7 @@ export const navEntries: NavEntry[] = [
     items: [
       { href: '/vocabulary-by-topic', label: 'Học Theo Chủ Đề', icon: Tags },
       { href: '/full-dictionary', label: 'Tổng Hợp Chủ Đề', icon: BookMarked },
+      { href: '/custom-topics', label: 'Tự Học Từ Vựng', icon: FileSpreadsheet },
     ],
   },
   { href: '/textbook', label: 'Sách Giáo Khoa', icon: BookOpenText },

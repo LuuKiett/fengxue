@@ -1793,6 +1793,44 @@ Cause: `/full-dictionary` and `/tocfl-dictionary` still had the 2nd+-chain-batch
 - `/full-dictionary`/`/tocfl-dictionary`/`/review-dictionary` flashcard advance now also
   updates `knownFlashcard` in local state (same gap `/textbook` fixed earlier).
 
+## "Tự Học Từ Vựng" — shared Excel-imported topics (`/custom-topics`, migration 0024)
+
+Sidebar "Chủ Đề" group → "Tự Học Từ Vựng". An "Import Excel" button uploads a file to
+`app/api/custom-topics/import/route.ts`; **each import creates one new topic** (name
+defaults to `TỪ VỰNG dd/mm/yyyy`, editable before upload). Clicking a topic opens the
+same detail view as `/vocabulary-by-topic` (Flashcard/Nối Từ/Điền Từ + Biết/Không Biết +
+Học Từ Không Biết/Điền Từ Chưa Xong + word list), and "Chọn Nhóm Chủ Đề" group review
+works across imported topics.
+
+- **Topics are shared by every user** (explicit user request: "tạo chung cho mọi người
+  cùng học, không theo tài khoản"). `custom_topics.created_by` is only used for RLS:
+  everyone authenticated can read topics/words; only the creator can rename/delete a
+  topic or change its words (UI hides the pencil/trash buttons otherwise). Script-seeded
+  topics have `created_by = NULL` → not editable from the UI at all. Progress
+  (`custom_topic_progress`) is **per-user**, same shape as `topic_vocabulary_progress`
+  keyed by `(user_id, topic_id, mode)`; deleting a topic cascades to everyone's progress.
+- **Page is `/vocabulary-by-topic/page.tsx` mechanically converted** (level axis removed,
+  `topic_vocabulary(_progress)` → `custom_topic_words`/`custom_topic_progress`,
+  `topic_key` → `topic_id`; the `topicKey` variable name was kept and holds the uuid).
+  Bug fixes to that page's state machine likely need porting here too.
+- **Sheet format** (`lib/utils/customTopicImport.ts`, reference file `Chineses.xlsx`):
+  first sheet only, no header needed — the Hán tự column is auto-detected as the column
+  with the most CJK cells, then Pinyin / Nghĩa / Ghi chú are the next 3 columns (so an
+  optional STT column or header row is fine). Missing pinyin → dictionary's, else
+  pinyin-pro with the usual `POLYPHONE_FIXES` (4th copy). Missing meaning → dictionary's
+  (`dictionary_words`, then `full_dictionary_words`), else the row is skipped and
+  reported. Example sentences are backfilled from the same dictionaries; "Ghi chú" is
+  stored in `note` and shown in `WordCardList` (new optional `note` prop).
+- `scripts/seed-custom-topic.js <file.xlsx> ["name"] [--dry]` creates a shared topic
+  directly via `DATABASE_URL`, reusing the same TS parser (transpiled on the fly with
+  `typescript`). Used once to seed "TỪ VỰNG 03/11/2026" from `Chineses.xlsx` (119 words;
+  `轉/拐` skipped — no meaning in the sheet or dictionaries).
+- Verified: `tsc --noEmit` clean; RLS replayed with a throwaway signed-up user via
+  `supabase-js` (sees the seeded topic + 119 words, progress upsert OK, cannot
+  rename/delete/insert words into others' topics, can create/delete its own).
+  `npm run build` could not be run in that session (Google Fonts fetch blocked by the
+  sandbox), and no browser click-through was done.
+
 ---
 
 **Rule for future sessions:** when you finish a task in this repo, update this file
