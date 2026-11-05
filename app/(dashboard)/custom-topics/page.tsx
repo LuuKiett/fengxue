@@ -30,6 +30,7 @@ import {
   Pencil,
   Trash2,
   FileSpreadsheet,
+  Download,
 } from 'lucide-react'
 import confetti from 'canvas-confetti'
 
@@ -547,8 +548,16 @@ export default function CustomTopicsPage() {
         const progress = await fetchProgressRow(user.id, topicKey, mode)
         const learnedIds = isUnknownReview ? (progress?.unknown_word_ids || []) : getLearnedIds(progress)
         if (learnedIds.length === 0) { setLoading(false); return }
-        const shuffled = shuffleArray(learnedIds)
-        await loadStage(topicKey, mode, shuffled, 0, learnedIds.length, size)
+        // Flashcard reviews keep the topic's sheet order (word_order is order_index-
+        // sorted); Matching/Điền Từ reviews stay reshuffled.
+        let drawOrder: string[]
+        if (mode === 'flashcard') {
+          const pos = new Map((progress?.word_order || []).map((id, i) => [id, i]))
+          drawOrder = [...learnedIds].sort((a, b) => (pos.get(a) ?? 1e9) - (pos.get(b) ?? 1e9))
+        } else {
+          drawOrder = shuffleArray(learnedIds)
+        }
+        await loadStage(topicKey, mode, drawOrder, 0, learnedIds.length, size)
       } else if (mode === 'flashcard') {
         const allWords = await fetchAllRows<{ id: string }>((from, to) =>
           supabase
@@ -567,17 +576,30 @@ export default function CustomTopicsPage() {
           new Set(progress.word_order).size === new Set(allIds).size &&
           [...new Set(progress.word_order)].every((id) => allIds.includes(id))
 
-        if (!progress || !idsMatch) {
-          const wordOrder = shuffleArray(allIds)
+        // Flashcard follows the sheet's order (order_index), never shuffled. A row whose
+        // stored order differs (created before this rule, or words changed) is reset to
+        // start from word 1 — same self-healing reset /textbook uses.
+        const orderMatches = progress ? progress.word_order.every((id, i) => id === allIds[i]) : false
+        if (!progress || !idsMatch || !orderMatches) {
           const { data: upserted } = await supabase
             .from('custom_topic_progress')
             .upsert(
-              { user_id: user.id, topic_id: topicKey, mode: 'flashcard', word_order: wordOrder, current_index: 0 },
+              { user_id: user.id, topic_id: topicKey, mode: 'flashcard', word_order: allIds, current_index: 0, unknown_word_ids: [], unknown_resolved_count: 0, updated_at: new Date().toISOString() },
               { onConflict: 'user_id,topic_id,mode' }
             )
             .select('word_order, current_index, unknown_word_ids')
             .single()
           progress = upserted
+          unknownIdsRef.current = []
+          unknownResolvedRef.current = 0
+          setUnknownRemaining(0)
+          setTopicInfos((prev) =>
+            prev.map((t) =>
+              t.topicKey === topicKey
+                ? { ...t, learnedFlashcard: 0, knownFlashcard: 0, unknownCount: 0, unknownResolvedCount: 0 }
+                : t
+            )
+          )
         }
         if (!progress) { setLoading(false); return }
         await loadStage(topicKey, 'flashcard', progress.word_order, progress.current_index, allIds.length, size)
@@ -636,7 +658,8 @@ export default function CustomTopicsPage() {
 
     const byId: Record<string, TopicWord> = {}
     for (const w of wordsData || []) byId[w.id] = w
-    const ordered = shuffleArray(stageIds.map((id) => byId[id]).filter(Boolean))
+    const rawOrdered = stageIds.map((id) => byId[id]).filter(Boolean)
+    const ordered = mode === 'flashcard' ? rawOrdered : shuffleArray(rawOrdered)
 
     setStageWords(ordered)
     setStageNumber(Math.floor(currentIndex / size) + 1)
@@ -728,7 +751,7 @@ export default function CustomTopicsPage() {
               .order('order_index', { ascending: true })
               .range(from, to)
           )
-          const wordOrder = shuffleArray(allWords.map((w) => w.id))
+          const wordOrder = allWords.map((w) => w.id)
           const { data: upserted } = await supabase
             .from('custom_topic_progress')
             .upsert(
@@ -1124,9 +1147,9 @@ export default function CustomTopicsPage() {
       let wordOrder: string[] = []
       if (mode === 'flashcard') {
         const allWords = await fetchAllRows<{ id: string }>((from, to) =>
-          supabase.from('custom_topic_words').select('id').eq('topic_id', topicKey).range(from, to)
+          supabase.from('custom_topic_words').select('id').eq('topic_id', topicKey).order('order_index', { ascending: true }).range(from, to)
         )
-        wordOrder = shuffleArray(allWords.map((w) => w.id))
+        wordOrder = allWords.map((w) => w.id)
       } else {
         const parentProgress = await fetchProgressRow(user.id, topicKey, 'flashcard')
         wordOrder = shuffleArray(getModePoolIds(parentProgress, mode))
@@ -1263,6 +1286,14 @@ export default function CustomTopicsPage() {
     : modePoolTotal(info, activeMode) - modeLearnedCount(info, activeMode)
 
   const modeSelectInfo = topicInfos.find((t) => t.topicKey === modeSelectTopicKey)
+
+  // 1-based position of each word in the topic's word list (Row 2), shown as the
+  // "STT N" badge on Flashcard.
+  const wordRankMap = useMemo(() => {
+    const m: Record<string, number> = {}
+    tableWords.forEach((w, i) => { m[w.id] = i + 1 })
+    return m
+  }, [tableWords])
 
   const isSearchingTable = tableSearch.trim().length > 0
   const filteredTableWords = useMemo(() => {
@@ -1620,9 +1651,18 @@ export default function CustomTopicsPage() {
                     <p className="text-xs text-slate-400 font-semibold">Mỗi lần import sẽ tạo một chủ đề mới (dùng chung cho mọi người) để học Flashcard, Nối Từ, Điền Từ.</p>
                   </div>
                 </div>
-                <button onClick={openImportModal} className="cartoon-btn px-4 py-2.5 text-sm flex items-center gap-2">
-                  <Upload className="w-4 h-4" /> Import Excel
-                </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <a
+                    href="/api/custom-topics/template"
+                    download
+                    className="cartoon-btn cartoon-btn-secondary px-4 py-2.5 text-sm flex items-center gap-2"
+                  >
+                    <Download className="w-4 h-4" /> Mẫu Excel
+                  </a>
+                  <button onClick={openImportModal} className="cartoon-btn px-4 py-2.5 text-sm flex items-center gap-2">
+                    <Upload className="w-4 h-4" /> Import Excel
+                  </button>
+                </div>
               </div>
 
               {/* Group-topic picker toggle */}
@@ -2070,7 +2110,13 @@ export default function CustomTopicsPage() {
 
                 <div className="bg-slate-50 border border-slate-100 rounded-2xl p-3 text-[11px] text-slate-500 font-semibold space-y-1">
                   <p className="font-black text-slate-600">Cấu trúc sheet đầu tiên:</p>
-                  <p>STT (tuỳ chọn) | Hán tự | Pinyin | Nghĩa tiếng Việt | Ghi chú (tuỳ chọn)</p>
+                  <p>STT (tuỳ chọn) | Hán tự | Pinyin | Nghĩa tiếng Việt | Ghi chú (tuỳ chọn) | Ví dụ (tuỳ chọn)</p>
+                  <p>Ô Ví dụ ghi 3 dòng trong cùng 1 ô (Alt+Enter để xuống dòng): Hán tự, Pinyin, Nghĩa. Không có ví dụ thì lấy từ từ điển nếu có.</p>
+                  <p>
+                    <a href="/api/custom-topics/template" download className="text-blue-600 font-black underline inline-flex items-center gap-1">
+                      <Download className="w-3 h-3" /> Tải file Excel mẫu
+                    </a>
+                  </p>
                   <p>Dòng thiếu pinyin sẽ tự sinh pinyin; dòng thiếu nghĩa sẽ lấy nghĩa từ từ điển nếu có, nếu không sẽ bị bỏ qua.</p>
                 </div>
 
@@ -2188,6 +2234,7 @@ export default function CustomTopicsPage() {
             vietnamese={stageWords[flashIdx].vietnamese}
             isFlipped={isFlipped}
             onFlip={() => setIsFlipped(!isFlipped)}
+            sttNumber={groupSessionActive ? undefined : wordRankMap[stageWords[flashIdx].id]}
             example={
               stageWords[flashIdx].example_hanzi
                 ? {

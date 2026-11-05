@@ -1821,6 +1821,19 @@ works across imported topics.
   (`dictionary_words`, then `full_dictionary_words`), else the row is skipped and
   reported. Example sentences are backfilled from the same dictionaries; "Ghi chú" is
   stored in `note` and shown in `WordCardList` (new optional `note` prop).
+- **Optional "Ví dụ" column** (follow-up): one cell with the example on 3 lines
+  (Alt+Enter) — Hán tự / Pinyin / Nghĩa (`parseExampleCell`; 2 lines = Hán tự + Nghĩa
+  with generated pinyin). Found by a header containing "ví dụ"/"example", else the
+  column after Ghi chú. Multi-line cells are excluded from the Hán-tự-column CJK count
+  so a full example column can't win the detection. A sheet example overrides the
+  dictionary backfill. "Mẫu Excel" button (+ link in the import modal) downloads
+  `GET /api/custom-topics/template` with this exact layout.
+- **Flashcard follows sheet order (`order_index`), never shuffled** — same rule as
+  `/textbook`: `word_order` = ordered ids, `loadStage` only shuffles matching/fill_in,
+  flashcard review draws sort by `word_order` position, and an existing flashcard row
+  whose order ≠ `order_index` order is reset once to word 1 (clearing Biết/Không Biết).
+  Flashcard shows the "STT N" badge from the topic's word list (not in group sessions,
+  which stay random). Nối Từ/Điền Từ remain shuffled.
 - `scripts/seed-custom-topic.js <file.xlsx> ["name"] [--dry]` creates a shared topic
   directly via `DATABASE_URL`, reusing the same TS parser (transpiled on the fly with
   `typescript`). Used once to seed "TỪ VỰNG 03/11/2026" from `Chineses.xlsx` (119 words;

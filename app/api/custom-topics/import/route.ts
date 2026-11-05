@@ -31,7 +31,7 @@ export async function POST(request: NextRequest) {
     const rows = parseVocabWorkbook(workbook)
     if (rows.length === 0) {
       return NextResponse.json({
-        error: 'Không tìm thấy từ vựng nào trong sheet đầu tiên. Cấu trúc cần có: (STT) | Hán tự | Pinyin | Nghĩa tiếng Việt | (Ghi chú).',
+        error: 'Không tìm thấy từ vựng nào trong sheet đầu tiên. Cấu trúc cần có: (STT) | Hán tự | Pinyin | Nghĩa tiếng Việt | (Ghi chú) | (Ví dụ). Tải "Mẫu Excel" để xem cách ghi.',
       }, { status: 400 })
     }
 
