@@ -1095,11 +1095,13 @@ both changes automatically apply everywhere it's used: `/review-dictionary`,
 The shared `speak()` helper uses the browser's Web Speech API, so voice quality still
 depends on the voices installed/provided by each device and cannot be made identical
 across devices without fixed audio files or a single TTS service. It waits briefly for
-the browser's asynchronous voice list, selects only a Taiwan-Mandarin (`zh-TW` /
-`zh-Hant-TW`) voice, and does not silently substitute a mainland (`zh-CN`) voice. If
-no Taiwan voice is available, the browser fallback may still differ by device; users
-need a Taiwan-Mandarin voice installed/enabled for consistent regional pronunciation.
-Each new play cancels queued speech so rapid speaker clicks do not play stale words.
+the browser's asynchronous voice list and prefers a Taiwan-Mandarin (`zh-TW` /
+`zh-Hant-TW`) voice. If unavailable, it explicitly warns and uses another Chinese
+voice (often `zh-CN`) rather than the browser's potentially non-Chinese default; if no
+Chinese voice exists, playback is skipped and an error is logged. It does not cancel
+speech when idle, since repeated unconditional `speechSynthesis.cancel()` can clip
+short utterances on desktop browsers. When interrupting active speech, it waits briefly
+before starting the next utterance to avoid clipping its initial sound.
 
 ## Điền Từ: partial submit, direct hanzi typing, and per-word retry tracking
 

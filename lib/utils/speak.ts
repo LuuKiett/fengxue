@@ -17,14 +17,21 @@ function isTaiwanMandarin(voice: SpeechSynthesisVoice) {
 }
 
 function pickVoice(voices: SpeechSynthesisVoice[]) {
-  const taiwanVoices = voices.filter(isTaiwanMandarin)
+  const chineseVoices = voices.filter((voice) => voice.lang.toLowerCase().startsWith('zh'))
+  const taiwanVoices = chineseVoices.filter(isTaiwanMandarin)
 
   for (const name of PREFERRED_TAIWAN_VOICE_NAMES) {
     const match = taiwanVoices.find((voice) => voice.name.includes(name))
     if (match) return match
   }
 
-  return taiwanVoices.find((voice) => voice.default) ?? taiwanVoices[0] ?? null
+  return (
+    taiwanVoices.find((voice) => voice.default) ??
+    taiwanVoices[0] ??
+    chineseVoices.find((voice) => voice.default) ??
+    chineseVoices[0] ??
+    null
+  )
 }
 
 function loadVoices(synthesis: SpeechSynthesis): Promise<SpeechSynthesisVoice[]> {
@@ -80,7 +87,6 @@ export function speak(text: string, options: SpeakOptions = {}) {
   const synthesis = window.speechSynthesis
   const requestId = ++latestRequestId
 
-  synthesis.cancel()
   if (synthesis.paused) synthesis.resume()
 
   const utterance = new SpeechSynthesisUtterance(text)
@@ -99,8 +105,22 @@ export function speak(text: string, options: SpeakOptions = {}) {
     const voice = pickVoice(voices)
     if (voice) {
       utterance.voice = voice
+      if (!isTaiwanMandarin(voice)) {
+        console.warn(
+          `No Taiwan-Mandarin voice is available; using ${voice.lang} voice "${voice.name}".`,
+        )
+      }
     } else {
-      console.warn('No Taiwan-Mandarin voice is available; using the browser fallback.')
+      console.error('No Chinese speech voice is available on this device.')
+      return
+    }
+
+    if (synthesis.speaking || synthesis.pending) {
+      synthesis.cancel()
+      window.setTimeout(() => {
+        if (requestId === latestRequestId) synthesis.speak(utterance)
+      }, 120)
+      return
     }
 
     synthesis.speak(utterance)
