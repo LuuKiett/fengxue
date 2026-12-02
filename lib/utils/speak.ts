@@ -1,56 +1,65 @@
-// Centralized Chinese TTS so every page sounds the same instead of each screen
-// picking its own SpeechSynthesisUtterance defaults (which left pronunciation at the
-// mercy of whatever voice the browser happened to default to for `lang=zh-TW`).
-// We explicitly pin ONE female Traditional-Chinese voice by scanning the browser's own
-// voice list for known female voice names — no navigator/OS/device sniffing, since the
-// available voices already tell us everything we need.
-
-// Common female Mandarin voice names across engines/platforms (Chrome, Edge/Windows,
-// macOS/iOS Safari). Checked in order — first match found in the browser's actual
-// voice list wins. Falls back to the first available zh-TW/zh voice if none of these
-// are present, and finally to the browser's own default for `lang` if there are no
-// Chinese voices at all.
-const PREFERRED_FEMALE_VOICE_NAMES = [
-  'Mei-Jia',       // macOS / iOS, zh-TW female
-  'Hanhan',        // Windows, zh-TW female
+const PREFERRED_TAIWAN_VOICE_NAMES = [
+  'Mei-Jia',
+  'Hanhan',
   'Zhiwei',
-  'Yating',        // Chrome/Google zh-TW female
-  '國語（臺灣）',    // Chrome/Google zh-TW female (Traditional label)
-  'Tingting',      // macOS zh-CN female
-  'Ting-Ting',
-  'Huihui',        // Windows zh-CN female
-  'Yaoyao',        // Windows zh-CN female
-  'Xiaoxiao',      // Windows zh-CN female
-  '普通话（中国大陆）', // Chrome/Google zh-CN female
+  'Yating',
+  '國語（臺灣）',
 ]
 
-let cachedVoice: SpeechSynthesisVoice | null | undefined // undefined = not resolved yet
+const VOICE_LOAD_TIMEOUT_MS = 1500
 
-function pickVoice(): SpeechSynthesisVoice | null {
-  if (cachedVoice !== undefined) return cachedVoice
+let voicesPromise: Promise<SpeechSynthesisVoice[]> | null = null
+let latestRequestId = 0
 
-  const voices = window.speechSynthesis.getVoices()
-  if (voices.length === 0) {
-    // Voice list hasn't loaded yet in this browser — don't cache a "no voice" result,
-    // so the next speak() call retries once voices are available.
-    return null
+function isTaiwanMandarin(voice: SpeechSynthesisVoice) {
+  const lang = voice.lang.replace(/_/g, '-')
+  return /^zh-(?:hant-)?tw(?:-|$)/i.test(lang)
+}
+
+function pickVoice(voices: SpeechSynthesisVoice[]) {
+  const taiwanVoices = voices.filter(isTaiwanMandarin)
+
+  for (const name of PREFERRED_TAIWAN_VOICE_NAMES) {
+    const match = taiwanVoices.find((voice) => voice.name.includes(name))
+    if (match) return match
   }
 
-  const zhVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('zh'))
+  return taiwanVoices.find((voice) => voice.default) ?? taiwanVoices[0] ?? null
+}
 
-  for (const name of PREFERRED_FEMALE_VOICE_NAMES) {
-    const match = zhVoices.find((v) => v.name.includes(name))
-    if (match) {
-      cachedVoice = match
-      return cachedVoice
+function loadVoices(synthesis: SpeechSynthesis): Promise<SpeechSynthesisVoice[]> {
+  const availableVoices = synthesis.getVoices()
+  if (availableVoices.length > 0) return Promise.resolve(availableVoices)
+  if (voicesPromise) return voicesPromise
+
+  const promise = new Promise<SpeechSynthesisVoice[]>((resolve) => {
+    let timeoutId: number | null = null
+
+    const finish = (voices: SpeechSynthesisVoice[]) => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId)
+      synthesis.removeEventListener('voiceschanged', onVoicesChanged)
+      resolve(voices)
     }
-  }
 
-  // No known female voice found by name — fall back to any Traditional Chinese voice,
-  // then any Chinese voice at all, so pronunciation is still Chinese rather than
-  // whatever the browser's global default happens to be.
-  cachedVoice = zhVoices.find((v) => v.lang.toLowerCase() === 'zh-tw') || zhVoices[0] || null
-  return cachedVoice
+    const onVoicesChanged = () => {
+      const voices = synthesis.getVoices()
+      if (voices.length > 0) finish(voices)
+    }
+
+    synthesis.addEventListener('voiceschanged', onVoicesChanged)
+    timeoutId = window.setTimeout(
+      () => finish(synthesis.getVoices()),
+      VOICE_LOAD_TIMEOUT_MS,
+    )
+    onVoicesChanged()
+  })
+
+  voicesPromise = promise
+  void promise.then(() => {
+    if (voicesPromise === promise) voicesPromise = null
+  })
+
+  return promise
 }
 
 export interface SpeakOptions {
@@ -58,17 +67,44 @@ export interface SpeakOptions {
   pitch?: number
 }
 
-/** Speaks Chinese text using one consistent female voice across the whole app. */
+/** Speaks Chinese using a Taiwan-Mandarin voice when the device provides one. */
 export function speak(text: string, options: SpeakOptions = {}) {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
+  if (typeof window === 'undefined') return
+  if (!text.trim()) return
+
+  if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+    console.error('Speech synthesis is not supported by this browser.')
+    return
+  }
+
+  const synthesis = window.speechSynthesis
+  const requestId = ++latestRequestId
+
+  synthesis.cancel()
+  if (synthesis.paused) synthesis.resume()
 
   const utterance = new SpeechSynthesisUtterance(text)
   utterance.lang = 'zh-TW'
   utterance.rate = options.rate ?? 0.85
   if (options.pitch !== undefined) utterance.pitch = options.pitch
+  utterance.onerror = (event) => {
+    if (event.error !== 'canceled' && event.error !== 'interrupted') {
+      console.error('Chinese speech synthesis failed:', event.error)
+    }
+  }
 
-  const voice = pickVoice()
-  if (voice) utterance.voice = voice
+  const play = (voices: SpeechSynthesisVoice[]) => {
+    if (requestId !== latestRequestId) return
 
-  window.speechSynthesis.speak(utterance)
+    const voice = pickVoice(voices)
+    if (voice) {
+      utterance.voice = voice
+    } else {
+      console.warn('No Taiwan-Mandarin voice is available; using the browser fallback.')
+    }
+
+    synthesis.speak(utterance)
+  }
+
+  void loadVoices(synthesis).then(play)
 }

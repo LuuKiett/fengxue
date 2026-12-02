@@ -1083,14 +1083,23 @@ but the component never rendered it — the grid only had Chữ Hán/Đáp Án/K
 Added a 5th column ("Pinyin") between Kết Quả and Nghĩa, masked as `•••••••` like the
 existing Nghĩa column until a row is graded, then revealing `w.pinyin`. Also added a
 `Volume2` speaker button next to the Chữ Hán cell calling the app's existing shared
-`speak()` util (`lib/utils/speak.ts` — pins one female zh-TW voice app-wide; same
-button markup/pattern already used on `/dictionary`), since this exercise had no
+`speak()` util (`lib/utils/speak.ts` — prefers one of the known zh-TW voices when
+available; same button markup/pattern already used on `/dictionary`), since this exercise had no
 pronunciation playback at all before. Since `FillInExercise` is a single shared
 component with no per-page copies (unlike most composer logic in this codebase, which
 is deliberately duplicated per page — see the Điền Từ / pinyin-composer notes above),
 both changes automatically apply everywhere it's used: `/review-dictionary`,
 `/vocabulary-by-topic`, `/full-dictionary`, `/tocfl-dictionary`, `/exercises/[date]`,
 `/learn`, `/review`. No per-page changes were needed.
+
+The shared `speak()` helper uses the browser's Web Speech API, so voice quality still
+depends on the voices installed/provided by each device and cannot be made identical
+across devices without fixed audio files or a single TTS service. It waits briefly for
+the browser's asynchronous voice list, selects only a Taiwan-Mandarin (`zh-TW` /
+`zh-Hant-TW`) voice, and does not silently substitute a mainland (`zh-CN`) voice. If
+no Taiwan voice is available, the browser fallback may still differ by device; users
+need a Taiwan-Mandarin voice installed/enabled for consistent regional pronunciation.
+Each new play cancels queued speech so rapid speaker clicks do not play stale words.
 
 ## Điền Từ: partial submit, direct hanzi typing, and per-word retry tracking
 
