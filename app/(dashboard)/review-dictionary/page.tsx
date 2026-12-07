@@ -54,7 +54,7 @@ interface LevelInfo {
   fillInUnknownResolvedCount: number
 }
 
-type StudyMode = 'flashcard' | 'fill_in'
+type StudyMode = 'flashcard' | 'matching' | 'fill_in'
 
 interface FlashcardProgressRow {
   word_order: string[]
@@ -165,6 +165,7 @@ export default function ReviewDictionaryPage() {
   const [resetConfirmLevel, setResetConfirmLevel] = useState<string | null>(null)
   // Mode chosen for the level currently being studied/set up
   const [activeMode, setActiveMode] = useState<StudyMode>('flashcard')
+  const [allWordsReviewMode, setAllWordsReviewMode] = useState(false)
   // True when the current/pending Flashcard session is drilling the "không biết"
   // pool (via "Học Từ Không Biết") instead of new words — only meaningful when
   // activeMode === 'flashcard'.
@@ -176,6 +177,7 @@ export default function ReviewDictionaryPage() {
   const [customStageSize, setCustomStageSize] = useState('')
   // The size actually used for the level currently in progress (kept stable across its stages)
   const [stageSize, setStageSize] = useState(DEFAULT_STAGE_SIZE)
+  const allWordsReviewIdsRef = useRef<string[]>([])
 
   const [step, setStep] = useState<'select' | 'flashcard' | 'fill_in' | 'matching' | 'complete'>('select')
   const [stageWords, setStageWords] = useState<DictWord[]>([])
@@ -301,6 +303,7 @@ export default function ReviewDictionaryPage() {
   async function startLevel(level: string, size: number) {
     setLoading(true)
     setStageSize(size)
+    setAllWordsReviewMode(false)
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return
@@ -421,7 +424,7 @@ export default function ReviewDictionaryPage() {
     }
   }
 
-  async function loadStage(level: string, wordOrder: string[], currentIndex: number, total: number, size: number) {
+  async function loadStage(level: string, wordOrder: string[], currentIndex: number, total: number, size: number, mode: StudyMode = activeMode) {
     setActiveLevel(level)
     const stageIds = wordOrder.slice(currentIndex, currentIndex + size)
 
@@ -450,7 +453,39 @@ export default function ReviewDictionaryPage() {
     setFlashIdx(0)
     setIsFlipped(false)
     progressAdvancedRef.current = false
-    setStep(activeMode === 'fill_in' ? 'fill_in' : 'flashcard')
+    if (mode === 'matching') {
+      setMatchingRound(0)
+      setMatchingType('hanzi_pinyin')
+      setRoundVocabs(ordered.slice(0, ITEMS_PER_ROUND))
+    }
+    setStep(mode === 'fill_in' ? 'fill_in' : mode === 'matching' ? 'matching' : 'flashcard')
+  }
+
+  async function startAllWordsReview(level: string, size: number, mode: StudyMode) {
+    setLoading(true)
+    setStageSize(size)
+    setActiveMode(mode)
+    setAllWordsReviewMode(true)
+    setUnknownReviewMode(false)
+    try {
+      const allWords = await fetchAllRows<DictWord>((from, to) =>
+        supabase
+          .from('dictionary_words')
+          .select('id, hanzi, pinyin, vietnamese, example_hanzi, example_pinyin, example_vietnamese')
+          .eq('level', level)
+          .order('order_index', { ascending: true })
+          .range(from, to)
+      )
+      const ids = shuffleArray(allWords.map((word) => word.id))
+      if (ids.length === 0) return
+      allWordsReviewIdsRef.current = ids
+      setLevelFullyComplete(false)
+      await loadStage(level, ids, 0, ids.length, size, mode)
+    } catch (err) {
+      console.error('Lỗi khi bắt đầu ôn tập toàn bộ từ:', err)
+    } finally {
+      setLoading(false)
+    }
   }
 
   // Draws a shuffled batch straight from the level's current unknown_word_ids pool —
@@ -459,6 +494,7 @@ export default function ReviewDictionaryPage() {
   async function startUnknownReview(level: string, size: number) {
     setLoading(true)
     setStageSize(size)
+    setAllWordsReviewMode(false)
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return
@@ -513,6 +549,7 @@ export default function ReviewDictionaryPage() {
   async function startFillInUnknownReview(level: string, size: number) {
     setLoading(true)
     setStageSize(size)
+    setAllWordsReviewMode(false)
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return
@@ -764,6 +801,11 @@ export default function ReviewDictionaryPage() {
   }
 
   const finishStage = async (fillInDoneIds?: string[]) => {
+    if (allWordsReviewMode) {
+      setLevelFullyComplete(false)
+      setStep('complete')
+      return
+    }
     // Progress was already persisted right after the flashcards finished (see
     // persistProgressAdvance) — this just shows the results screen. Call it again
     // defensively in case flashcards were somehow skipped (it's a no-op if already done).
@@ -779,6 +821,12 @@ export default function ReviewDictionaryPage() {
   // pointer exactly as before — a word being wrong doesn't block the stage from
   // completing, it just gets queued for "Điền Từ Chưa Xong" review later.
   const handleFillInSubmit = async (result: FillInResult) => {
+    if (allWordsReviewMode) {
+      setLevelFullyComplete(false)
+      setStep('complete')
+      return
+    }
+
     let ids = fillInUnknownIdsRef.current
     let resolved = fillInUnknownResolvedRef.current
     for (const id of result.correctIds) {
@@ -822,6 +870,13 @@ export default function ReviewDictionaryPage() {
 
   const continueNextStage = async () => {
     if (!activeLevel) return
+    if (allWordsReviewMode) {
+      const nextIndex = stageNumber * stageSize
+      if (nextIndex < allWordsReviewIdsRef.current.length) {
+        await loadStage(activeLevel, allWordsReviewIdsRef.current, nextIndex, allWordsReviewIdsRef.current.length, stageSize, activeMode)
+      }
+      return
+    }
     setLoading(true)
     try {
       const { data: { user } } = await supabase.auth.getUser()
@@ -1100,6 +1155,8 @@ export default function ReviewDictionaryPage() {
   const fillInUnknownResolvedCount = info?.fillInUnknownResolvedCount ?? 0
   const remaining = unknownReviewMode
     ? (activeMode === 'fill_in' ? fillInUnknownCount : unknownCount)
+    : allWordsReviewMode && activeMode !== 'flashcard'
+    ? (info?.total ?? 0)
     : activeMode === 'fill_in'
     ? (knownFlashcard - learnedFillIn)
     : (info ? (info.total - info.learnedFlashcard) : 0)
@@ -1145,7 +1202,10 @@ export default function ReviewDictionaryPage() {
                     return (
                       <button
                         key={info.level}
-                        onClick={() => setModeSelectLevel(info.level)}
+                        onClick={() => {
+                          setAllWordsReviewMode(false)
+                          setModeSelectLevel(info.level)
+                        }}
                         className="cartoon-card cursor-pointer p-5 bg-white text-left space-y-3"
                       >
                         <div className="flex items-center gap-2 flex-wrap">
@@ -1402,6 +1462,8 @@ export default function ReviewDictionaryPage() {
                     } else {
                       startUnknownReview(level, size)
                     }
+                  } else if (allWordsReviewMode) {
+                    startAllWordsReview(level, size, activeMode)
                   } else {
                     startLevel(level, size)
                   }
@@ -1425,6 +1487,20 @@ export default function ReviewDictionaryPage() {
                 <h4 className="font-black text-slate-800 text-lg text-center">
                   {modeSelectLevel} — Chọn Chế Độ Ôn Tập
                 </h4>
+                <label className="cartoon-card flex items-center gap-3 p-3 bg-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allWordsReviewMode}
+                    onChange={(event) => setAllWordsReviewMode(event.target.checked)}
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                  <span>
+                    <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
+                    <span className="block text-[11px] text-slate-400 font-semibold">
+                      Dùng mọi từ trong cấp độ cho Nối Từ/Điền Từ, không cần học Flashcard trước; không lưu tiến độ.
+                    </span>
+                  </span>
+                </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
                     onClick={() => {
@@ -1434,6 +1510,7 @@ export default function ReviewDictionaryPage() {
                         setModeSelectLevel(null)
                       } else {
                         setActiveMode('flashcard')
+                        setAllWordsReviewMode(false)
                         setUnknownReviewMode(false)
                         setPendingLevel(modeSelectLevel)
                         setModeSelectLevel(null)
@@ -1457,7 +1534,9 @@ export default function ReviewDictionaryPage() {
                       setPendingLevel(modeSelectLevel)
                       setModeSelectLevel(null)
                       const targetInfo = levelInfos.find((l) => l.level === modeSelectLevel)
-                      const rem = targetInfo ? (targetInfo.knownFlashcard - targetInfo.learnedFillIn) : DEFAULT_STAGE_SIZE
+                      const rem = targetInfo
+                        ? allWordsReviewMode ? targetInfo.total : targetInfo.knownFlashcard - targetInfo.learnedFillIn
+                        : DEFAULT_STAGE_SIZE
                       setStageSizeChoice(Math.min(rem, DEFAULT_STAGE_SIZE))
                       setCustomStageSize('')
                     }}
@@ -1469,6 +1548,26 @@ export default function ReviewDictionaryPage() {
                       Gõ pinyin để ghép đúng chữ Hán
                     </p>
                   </button>
+                  {allWordsReviewMode && (
+                    <button
+                      onClick={() => {
+                        setActiveMode('matching')
+                        setUnknownReviewMode(false)
+                        setPendingLevel(modeSelectLevel)
+                        setModeSelectLevel(null)
+                        const targetInfo = levelInfos.find((l) => l.level === modeSelectLevel)
+                        setStageSizeChoice(Math.min(targetInfo?.total ?? DEFAULT_STAGE_SIZE, DEFAULT_STAGE_SIZE))
+                        setCustomStageSize('')
+                      }}
+                      className="cartoon-card cursor-pointer p-4 bg-white text-center space-y-1.5"
+                    >
+                      <Puzzle className="w-8 h-8 mx-auto text-blue-500" />
+                      <p className="font-black text-slate-700 text-sm">Nối Từ</p>
+                      <p className="text-[11px] text-slate-400 font-semibold leading-snug">
+                        Nối toàn bộ từ trong cấp độ, không cần Flashcard
+                      </p>
+                    </button>
+                  )}
                   {(() => {
                     const targetInfo = levelInfos.find((l) => l.level === modeSelectLevel)
                     const unknownN = targetInfo?.unknownCount ?? 0
@@ -1705,10 +1804,18 @@ export default function ReviewDictionaryPage() {
 
           <div className="space-y-2">
             <h3 className="text-3xl font-black text-slate-800">
-              {unknownReviewMode ? 'Ôn Tập Xong! 🎉' : levelFullyComplete ? 'Hoàn Thành Toàn Bộ Cấp Độ! 🎉' : `Xong Đợt ${stageNumber}! 🎉`}
+              {allWordsReviewMode
+                ? 'Ôn Tập Toàn Bộ Xong! 🎉'
+                : unknownReviewMode
+                ? 'Ôn Tập Xong! 🎉'
+                : levelFullyComplete
+                ? 'Hoàn Thành Toàn Bộ Cấp Độ! 🎉'
+                : `Xong Đợt ${stageNumber}! 🎉`}
             </h3>
             <p className="text-slate-500 font-bold">
-              {unknownReviewMode
+              {allWordsReviewMode
+                ? `Bạn đã ôn tập ${stageWords.length} từ trong cấp độ ${activeLevel}. Tiến độ học không bị thay đổi.`
+                : unknownReviewMode
                 ? activeMode === 'fill_in'
                   ? fillInUnknownRemaining > 0
                     ? `Còn ${fillInUnknownRemaining} từ vẫn chưa điền đúng trong cấp độ ${activeLevel}.`
@@ -1721,11 +1828,32 @@ export default function ReviewDictionaryPage() {
                 : `Còn ${totalStages - stageNumber} đợt nữa để hoàn thành cấp độ ${activeLevel}.`}
             </p>
             <span className="inline-block text-xs font-black px-3 py-1 rounded-full bg-blue-50 text-blue-600">
-              {unknownReviewMode ? `Đã ôn tập ${stageWords.length} từ` : `+${stageWords.length} từ đã ôn trong đợt này`}
+              {allWordsReviewMode || unknownReviewMode ? `Đã ôn tập ${stageWords.length} từ` : `+${stageWords.length} từ đã ôn trong đợt này`}
             </span>
           </div>
 
-          {unknownReviewMode ? (
+          {allWordsReviewMode ? (
+            <div className="flex flex-col gap-2">
+              {stageNumber < totalStages ? (
+                <button onClick={continueNextStage} className="cartoon-btn w-full py-3 text-sm flex items-center justify-center gap-2">
+                  Ôn Tập Đợt Tiếp Theo <ArrowRight className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => activeLevel && startAllWordsReview(activeLevel, stageSize, activeMode)}
+                  className="cartoon-btn w-full py-3 text-sm flex items-center justify-center gap-2"
+                >
+                  <RotateCcw className="w-4 h-4" /> Ôn Tập Lại Toàn Bộ
+                </button>
+              )}
+              <button
+                onClick={() => { setStep('select'); setAllWordsReviewMode(false); loadLevelInfos() }}
+                className="cartoon-btn cartoon-btn-secondary w-full py-3 text-sm"
+              >
+                Quay Lại Chọn Cấp Độ
+              </button>
+            </div>
+          ) : unknownReviewMode ? (
             <div className="flex flex-col gap-2">
               {(activeMode === 'fill_in' ? fillInUnknownRemaining : unknownRemaining) > 0 && (
                 <button

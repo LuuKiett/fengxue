@@ -176,6 +176,7 @@ export default function TocflDictionaryPage() {
   const [learnStyleMode, setLearnStyleMode] = useState<StudyMode | null>(null)
   const [activeMode, setActiveMode] = useState<StudyMode>('flashcard')
   const [reviewMode, setReviewMode] = useState(false)
+  const [allWordsReviewMode, setAllWordsReviewMode] = useState(false)
   // True when the current/pending review session is drilling a "chưa biết"/"chưa
   // xong" retry pool (via "Học Từ Không Biết" for flashcard, or "Điền Từ Chưa Xong"
   // for fill_in) rather than a normal "already learned" review — always paired with
@@ -335,6 +336,7 @@ export default function TocflDictionaryPage() {
     setSizeChooserOpen(false)
     setLearnStyleMode(null)
     setReviewMode(false)
+    setAllWordsReviewMode(false)
     setUnknownReviewMode(false)
     setTableSearch('')
     setTablePage(1)
@@ -353,18 +355,31 @@ export default function TocflDictionaryPage() {
     return data
   }
 
-  async function startLevelMode(lvl: string, mode: StudyMode, size: number, isReview: boolean = false, isUnknownReview: boolean = false) {
+  async function startLevelMode(lvl: string, mode: StudyMode, size: number, isReview: boolean = false, isUnknownReview: boolean = false, isAllWordsReview: boolean = false) {
     setLoading(true)
     setStageSize(size)
     setActiveMode(mode)
-    setReviewMode(isReview)
+    setReviewMode(isReview || isAllWordsReview)
     setUnknownReviewMode(isUnknownReview)
+    setAllWordsReviewMode(isAllWordsReview)
     setChainMode(!isReview && mode === 'flashcard')
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return
 
-      if (isReview) {
+      if (isAllWordsReview) {
+        const allWords = await fetchAllRows<{ id: string }>((from, to) =>
+          supabase
+            .from('tocfl8000_words')
+            .select('id')
+            .eq('level', lvl)
+            .order('order_index', { ascending: true })
+            .range(from, to)
+        )
+        const allIds = allWords.map((w) => w.id)
+        if (allIds.length === 0) { setLoading(false); return }
+        await loadStage(lvl, mode, shuffleArray(allIds), 0, allIds.length, size)
+      } else if (isReview) {
         const progress = await fetchProgressRow(user.id, lvl, mode)
         const learnedIds = isUnknownReview ? (progress?.unknown_word_ids || []) : getLearnedIds(progress)
         if (mode === 'flashcard') {
@@ -760,6 +775,12 @@ export default function TocflDictionaryPage() {
   const handleFillInSubmit = async (result: FillInResult) => {
     if (!selectedLevel) return
 
+    if (allWordsReviewMode) {
+      setLevelFullyComplete(false)
+      setStep('complete')
+      return
+    }
+
     let ids = fillInUnknownIdsRef.current
     let resolved = fillInUnknownResolvedRef.current
     for (const id of result.correctIds) {
@@ -926,6 +947,8 @@ export default function TocflDictionaryPage() {
   const currentInfo = levelInfos.find((l) => l.level === selectedLevel)
   const remaining = !currentInfo
     ? 0
+    : allWordsReviewMode && activeMode !== 'flashcard'
+    ? currentInfo.total
     : unknownReviewMode
     ? (activeMode === 'fill_in' ? currentInfo.fillInUnknownCount : currentInfo.unknownCount)
     : reviewMode
@@ -1209,7 +1232,7 @@ export default function TocflDictionaryPage() {
                         : Math.min(remaining, stageSizeChoice)
                       const lvl = selectedLevel
                       setSizeChooserOpen(false)
-                      if (lvl) startLevelMode(lvl, activeMode, size, reviewMode, unknownReviewMode)
+                      if (lvl) startLevelMode(lvl, activeMode, size, reviewMode, unknownReviewMode, allWordsReviewMode && activeMode !== 'flashcard')
                     }}
                     className="cartoon-btn w-full py-3 text-sm flex items-center justify-center gap-2"
                   >
@@ -1220,6 +1243,21 @@ export default function TocflDictionaryPage() {
             </div>
           ) : (
             <>
+              <label className="cartoon-card flex items-center gap-3 p-3 bg-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allWordsReviewMode}
+                  onChange={(event) => setAllWordsReviewMode(event.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                <span className="min-w-0">
+                  <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
+                  <span className="block text-[11px] text-slate-400 font-semibold">
+                    Cho phép Nối Từ/Điền Từ dùng toàn bộ từ trong cấp độ, không cần học Flashcard trước; không thay đổi tiến độ.
+                  </span>
+                </span>
+              </label>
+
               {/* Row 1: Flashcard / Nối Từ / Điền Từ */}
               <div className="grid grid-cols-3 gap-2 sm:gap-3">
                 {(['flashcard', 'matching', 'fill_in'] as StudyMode[]).map((m) => {
@@ -1233,6 +1271,15 @@ export default function TocflDictionaryPage() {
                       key={m}
                       onClick={() => {
                         if (!currentInfo) return
+                        if (allWordsReviewMode && m !== 'flashcard') {
+                          setActiveMode(m)
+                          setReviewMode(true)
+                          setUnknownReviewMode(false)
+                          setSizeChooserOpen(true)
+                          setStageSizeChoice(Math.min(Math.max(currentInfo.total, 1), DEFAULT_STAGE_SIZE))
+                          setCustomStageSize('')
+                          return
+                        }
                         if (modeLearnedCount(currentInfo, m) > 0) {
                           setLearnStyleMode(m)
                           return
@@ -1596,7 +1643,7 @@ export default function TocflDictionaryPage() {
             ) : reviewMode ? (
               <div className="flex flex-col gap-2">
                 <button
-                  onClick={() => selectedLevel && startLevelMode(selectedLevel, activeMode, stageSize, true)}
+                  onClick={() => selectedLevel && startLevelMode(selectedLevel, activeMode, stageSize, true, false, allWordsReviewMode && activeMode !== 'flashcard')}
                   className="cartoon-btn w-full py-3 text-sm flex items-center justify-center gap-2"
                 >
                   <RotateCcw className="w-4 h-4" /> Ôn Tập Lại

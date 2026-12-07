@@ -218,6 +218,7 @@ export default function VocabularyByTopicPage() {
   // words (picked via the "Ôn Tập Từ Đã Học" option) rather than new words — review
   // sessions never advance `topic_vocabulary_progress` and never chain into Nối Từ.
   const [reviewMode, setReviewMode] = useState(false)
+  const [allWordsReviewMode, setAllWordsReviewMode] = useState(false)
   // True only for a "Điền Từ Chưa Xong" dead-end retry-review session (words answered
   // incorrectly/left incomplete on a past Điền Từ submit) — distinct from reviewMode's
   // existing "already correctly completed" review, which reviewMode alone already
@@ -269,6 +270,7 @@ export default function VocabularyByTopicPage() {
   const [selectedGroupTopics, setSelectedGroupTopics] = useState<string[]>([])
   const [groupModeModalOpen, setGroupModeModalOpen] = useState(false)
   const [groupMode, setGroupMode] = useState<StudyMode>('flashcard')
+  const [groupAllWordsReviewMode, setGroupAllWordsReviewMode] = useState(false)
   const [groupSizeStep, setGroupSizeStep] = useState(false)
   const [groupStageSizeChoice, setGroupStageSizeChoice] = useState<number>(DEFAULT_STAGE_SIZE)
   const [groupCustomStageSize, setGroupCustomStageSize] = useState('')
@@ -470,22 +472,36 @@ export default function VocabularyByTopicPage() {
     setFillInUnknownRemaining(fillInUnknownIdsRef.current.length)
   }
 
-  async function startTopic(topicKey: string, mode: StudyMode, size: number, isReview: boolean = false, isUnknownReview: boolean = false) {
+  async function startTopic(topicKey: string, mode: StudyMode, size: number, isReview: boolean = false, isUnknownReview: boolean = false, isAllWordsReview: boolean = false) {
     setLoading(true)
     setStageSize(size)
     setActiveTopicKey(topicKey)
     setActiveMode(mode)
-    setReviewMode(isReview || isUnknownReview)
+    setReviewMode(isReview || isUnknownReview || isAllWordsReview)
+    setAllWordsReviewMode(isAllWordsReview)
     setUnknownReviewMode(isUnknownReview)
     setFillInUnknownReviewMode(false)
     setChainMode(!isReview && !isUnknownReview && mode === 'flashcard')
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return
-      if (mode === 'fill_in') await loadFillInUnknownState(user.id, topicKey)
+      if (mode === 'fill_in' && !isAllWordsReview) await loadFillInUnknownState(user.id, topicKey)
       if (mode === 'flashcard') await loadFlashcardUnknownState(user.id, topicKey)
 
-      if (isReview || isUnknownReview) {
+      if (isAllWordsReview) {
+        const allWords = await fetchAllRows<{ id: string }>((from, to) =>
+          supabase
+            .from('topic_vocabulary')
+            .select('id')
+            .eq('level', level)
+            .eq('topic_key', topicKey)
+            .order('order_index', { ascending: true })
+            .range(from, to)
+        )
+        const allIds = allWords.map((w) => w.id)
+        if (allIds.length === 0) { setLoading(false); return }
+        await loadStage(topicKey, mode, shuffleArray(allIds), 0, allIds.length, size)
+      } else if (isReview || isUnknownReview) {
         const progress = await fetchProgressRow(user.id, topicKey, mode)
         const learnedIds = isUnknownReview ? (progress?.unknown_word_ids || []) : getLearnedIds(progress)
         if (learnedIds.length === 0) { setLoading(false); return }
@@ -615,6 +631,7 @@ export default function VocabularyByTopicPage() {
     setActiveTopicKey(topicKey)
     setActiveMode('fill_in')
     setReviewMode(true)
+    setAllWordsReviewMode(false)
     setFillInUnknownReviewMode(true)
     setChainMode(false)
     try {
@@ -863,10 +880,12 @@ export default function VocabularyByTopicPage() {
 
     if (reviewMode) {
       if (groupSessionActive) {
-        try {
-          await persistGroupResult('matching', stageWords.map((w) => w.id), [])
-        } catch (err) {
-          console.error('Lỗi khi lưu tiến độ ôn tập nhóm:', err)
+        if (!allWordsReviewMode) {
+          try {
+            await persistGroupResult('matching', stageWords.map((w) => w.id), [])
+          } catch (err) {
+            console.error('Lỗi khi lưu tiến độ ôn tập nhóm:', err)
+          }
         }
       }
       setTopicFullyComplete(false)
@@ -959,6 +978,12 @@ export default function VocabularyByTopicPage() {
 
   const handleFillInSubmit = async (result: FillInResult) => {
     if (!activeTopicKey) return
+
+    if (allWordsReviewMode) {
+      setTopicFullyComplete(false)
+      setStep('complete')
+      return
+    }
 
     if (groupSessionActive) {
       if (progressAdvancedRef.current) return
@@ -1130,6 +1155,7 @@ export default function VocabularyByTopicPage() {
     setGroupSizeStep(false)
     setFillInUnknownReviewMode(false)
     setUnknownReviewMode(false)
+    setAllWordsReviewMode(groupAllWordsReviewMode)
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return
@@ -1137,14 +1163,23 @@ export default function VocabularyByTopicPage() {
       const topicsForSession = selectedGroupTopics
       const modeForSession = groupMode
 
-      const allLearnedIds: string[] = []
-      for (const topicKey of topicsForSession) {
-        const progress = await fetchProgressRow(user.id, topicKey, 'flashcard')
-        allLearnedIds.push(...getLearnedIds(progress))
-      }
-      if (allLearnedIds.length === 0) { setLoading(false); return }
+      const allReviewIds = groupAllWordsReviewMode
+        ? (await Promise.all(topicsForSession.map((topicKey) =>
+            fetchAllRows<{ id: string }>((from, to) =>
+              supabase
+                .from('topic_vocabulary')
+                .select('id')
+                .eq('level', level)
+                .eq('topic_key', topicKey)
+                .range(from, to)
+            )
+          ))).flat().map((word) => word.id)
+        : (await Promise.all(topicsForSession.map(async (topicKey) =>
+            getLearnedIds(await fetchProgressRow(user.id, topicKey, 'flashcard'))
+          ))).flat()
+      if (allReviewIds.length === 0) { setLoading(false); return }
 
-      const pickedIds = shuffleArray(allLearnedIds).slice(0, size)
+      const pickedIds = shuffleArray(allReviewIds).slice(0, size)
       const { data: wordsData } = await supabase
         .from('topic_vocabulary')
         .select('id, topic_key, hanzi, pinyin, vietnamese, example_hanzi, example_pinyin, example_vietnamese')
@@ -1209,6 +1244,8 @@ export default function VocabularyByTopicPage() {
     ? info.fillInUnknownCount
     : unknownReviewMode
     ? info.unknownCount
+    : allWordsReviewMode && activeMode !== 'flashcard'
+    ? info.total
     : reviewMode
     ? modeLearnedCount(info, activeMode)
     : modePoolTotal(info, activeMode) - modeLearnedCount(info, activeMode)
@@ -1239,7 +1276,7 @@ export default function VocabularyByTopicPage() {
   // (matching/fill_in "parent pool") to reuse once topics are mixed together.
   const groupLearnedTotal = topicInfos
     .filter((t) => selectedGroupTopics.includes(t.topicKey))
-    .reduce((sum, t) => sum + t.learnedFlashcard, 0)
+    .reduce((sum, t) => sum + (groupAllWordsReviewMode ? t.total : t.learnedFlashcard), 0)
 
   return (
     <div className="space-y-6">
@@ -1271,7 +1308,9 @@ export default function VocabularyByTopicPage() {
                     </span>
                   </h4>
                   <p className="text-xs text-slate-500 font-semibold">
-                    Chọn số từ muốn ôn tập ngẫu nhiên trong số các từ đã học bằng Flashcard ở {selectedGroupTopics.length} chủ đề đã chọn.
+                    {groupAllWordsReviewMode
+                      ? `Ôn tập ngẫu nhiên toàn bộ từ trong ${selectedGroupTopics.length} chủ đề đã chọn; không thay đổi tiến độ.`
+                      : `Chọn số từ muốn ôn tập ngẫu nhiên trong số các từ đã học bằng Flashcard ở ${selectedGroupTopics.length} chủ đề đã chọn.`}
                   </p>
                 </div>
               </div>
@@ -1279,7 +1318,7 @@ export default function VocabularyByTopicPage() {
               <div className="bg-slate-50 border border-slate-100 rounded-2xl p-4">
                 <div className="text-center">
                   <span className="block text-[10px] font-bold text-emerald-500 uppercase leading-normal">
-                    Tổng từ đã học (Flashcard) ở các chủ đề đã chọn
+                    {groupAllWordsReviewMode ? 'Tổng số từ trong các chủ đề đã chọn' : 'Tổng từ đã học (Flashcard) ở các chủ đề đã chọn'}
                   </span>
                   <span className="text-sm font-black text-emerald-600">{groupLearnedTotal} từ</span>
                 </div>
@@ -1378,6 +1417,21 @@ export default function VocabularyByTopicPage() {
               </div>
 
               {/* Row 1: Flashcard / Nối Từ / Điền Từ */}
+              <label className="cartoon-card flex items-center gap-3 p-3 bg-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allWordsReviewMode}
+                  onChange={(event) => setAllWordsReviewMode(event.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                <span className="min-w-0">
+                  <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
+                  <span className="block text-[11px] text-slate-400 font-semibold">
+                    Cho phép Nối Từ/Điền Từ dùng toàn bộ từ trong chủ đề, không cần học Flashcard trước; không thay đổi tiến độ.
+                  </span>
+                </span>
+              </label>
+
               <div className="grid grid-cols-3 gap-2 sm:gap-3">
                 {(['flashcard', 'matching', 'fill_in'] as StudyMode[]).map((m) => {
                   const meta = MODE_META[m]
@@ -1389,6 +1443,16 @@ export default function VocabularyByTopicPage() {
                     <button
                       key={m}
                       onClick={() => {
+                        if (allWordsReviewMode && m !== 'flashcard') {
+                          setActiveMode(m)
+                          setReviewMode(true)
+                          setFillInUnknownReviewMode(false)
+                          setUnknownReviewMode(false)
+                          setPendingTopicKey(modeSelectInfo.topicKey)
+                          setStageSizeChoice(Math.min(Math.max(modeSelectInfo.total, 1), DEFAULT_STAGE_SIZE))
+                          setCustomStageSize('')
+                          return
+                        }
                         // Any mode on a topic that already has learned words *in that
                         // same mode*: ask "new words" vs "review learned words" first,
                         // instead of assuming new-words-only (see learnStyleTopicKey
@@ -1714,6 +1778,8 @@ export default function VocabularyByTopicPage() {
                       ? 'Chọn số từ muốn ôn tập lại trong số các từ bạn đã điền sai hoặc chưa xong.'
                       : unknownReviewMode
                       ? 'Ôn lại các từ bạn đã đánh dấu "Không Biết" — chọn Biết để từ đó không hiện lại nữa.'
+                      : allWordsReviewMode
+                      ? `Ôn tập toàn bộ ${info?.total ?? 0} từ trong chủ đề này; không thay đổi tiến độ học.`
                       : reviewMode
                       ? `Chọn số từ muốn ôn tập lại trong số các từ bạn đã ${MODE_VERB[activeMode]} xong.`
                       : activeMode === 'flashcard'
@@ -1815,7 +1881,7 @@ export default function VocabularyByTopicPage() {
                   if (fillInUnknownReviewMode) {
                     startFillInUnknownReview(topicKey, size)
                   } else {
-                    startTopic(topicKey, activeMode, size, reviewMode && !unknownReviewMode, unknownReviewMode)
+                    startTopic(topicKey, activeMode, size, reviewMode && !unknownReviewMode, unknownReviewMode, allWordsReviewMode && activeMode !== 'flashcard')
                   }
                 }}
                 className="cartoon-btn w-full py-3 text-sm flex items-center justify-center gap-2"
@@ -1960,8 +2026,22 @@ export default function VocabularyByTopicPage() {
                   🗂️ Ôn Tập {selectedGroupTopics.length} Chủ Đề — Chọn Chế Độ
                 </h4>
                 <p className="text-xs text-slate-500 font-semibold text-center -mt-2">
-                  Sẽ ôn lại các từ đã học bằng Flashcard, gộp ngẫu nhiên từ các chủ đề đã chọn.
+                  Chọn chế độ ôn cho các chủ đề đã chọn.
                 </p>
+                <label className="cartoon-card flex items-center gap-3 p-3 bg-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={groupAllWordsReviewMode}
+                    onChange={(event) => setGroupAllWordsReviewMode(event.target.checked)}
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                  <span>
+                    <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
+                    <span className="block text-[11px] text-slate-400 font-semibold">
+                      Dùng mọi từ của chủ đề đã chọn cho Nối Từ/Điền Từ, không cần Flashcard; không lưu tiến độ.
+                    </span>
+                  </span>
+                </label>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   {(['flashcard', 'matching', 'fill_in'] as StudyMode[]).map((m) => {
                     const meta = MODE_META[m]
@@ -1971,6 +2051,7 @@ export default function VocabularyByTopicPage() {
                         key={m}
                         onClick={() => {
                           setGroupMode(m)
+                          if (m === 'flashcard') setGroupAllWordsReviewMode(false)
                           setGroupModeModalOpen(false)
                           setGroupSizeStep(true)
                           setGroupStageSizeChoice(Math.min(Math.max(groupLearnedTotal, 1), DEFAULT_STAGE_SIZE))
@@ -2138,9 +2219,13 @@ export default function VocabularyByTopicPage() {
                     ? `Còn ${unknownRemaining} từ vẫn chưa biết trong chủ đề ${activeTopicInfo?.label}.`
                     : `Bạn đã học hết các từ "chưa biết" trong chủ đề ${activeTopicInfo?.label}! 🎉`
                   : groupSessionActive
-                  ? `Bạn đã ôn tập lại các từ đã học bằng Flashcard trong ${selectedGroupTopics.length} chủ đề đã chọn.`
+                  ? allWordsReviewMode
+                    ? `Bạn đã ôn tập toàn bộ từ trong ${selectedGroupTopics.length} chủ đề đã chọn. Tiến độ học không bị thay đổi.`
+                    : `Bạn đã ôn tập lại các từ đã học bằng Flashcard trong ${selectedGroupTopics.length} chủ đề đã chọn.`
                   : reviewMode
-                  ? `Bạn đã ôn tập lại các từ đã học trong chủ đề ${activeTopicInfo?.label}.`
+                  ? allWordsReviewMode
+                    ? `Bạn đã ôn tập toàn bộ từ trong chủ đề ${activeTopicInfo?.label}. Tiến độ học không bị thay đổi.`
+                    : `Bạn đã ôn tập lại các từ đã học trong chủ đề ${activeTopicInfo?.label}.`
                   : topicFullyComplete
                   ? `Chúc mừng! Bạn đã ${MODE_META[activeMode].label.toLowerCase()} hết chủ đề ${activeTopicInfo?.label}.`
                   : `Còn ${totalStages - stageNumber} đợt nữa để hoàn thành ${MODE_META[activeMode].label.toLowerCase()} chủ đề này.`}
@@ -2162,7 +2247,7 @@ export default function VocabularyByTopicPage() {
                             ? startFillInUnknownReview(activeTopicKey, stageSize)
                             : unknownReviewMode
                             ? startTopic(activeTopicKey, 'flashcard', stageSize, false, true)
-                            : startTopic(activeTopicKey, activeMode, stageSize, true))
+                            : startTopic(activeTopicKey, activeMode, stageSize, true, false, allWordsReviewMode))
                     }
                     className="cartoon-btn w-full py-3 text-sm flex items-center justify-center gap-2"
                   >

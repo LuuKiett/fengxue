@@ -1855,6 +1855,18 @@ works across imported topics.
   `npm run build` could not be run in that session (Google Fonts fetch blocked by the
   sandbox), and no browser click-through was done.
 
+## “Ôn Tập Toàn Bộ” for Nối Từ/Điền Từ
+
+The review-mode toggle on `/review-dictionary`, `/full-dictionary`,
+`/tocfl-dictionary`, `/textbook`, `/vocabulary-by-topic`, and `/custom-topics`
+lets users choose Nối Từ or Điền Từ from the entire selected level/lesson/topic,
+without requiring prior Flashcard study. It also applies to multi-topic review on the
+last two pages. All-word sessions are randomized, stage-sized review sessions and do
+not update learned progress or Điền Từ retry pools; keep them on the existing
+`reviewMode` completion path (and retain the dedicated no-write guard in Điền Từ).
+The calendar/day exercise pages already use the selected day’s vocabulary directly and
+do not have this Flashcard-gated pool, so they do not need this toggle.
+
 ---
 
 **Rule for future sessions:** when you finish a task in this repo, update this file
