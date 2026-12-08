@@ -46,7 +46,9 @@ interface LevelInfo {
   knownFlashcard: number
   unknownCount: number
   unknownResolvedCount: number
+  learnedMatchingAllWords: number
   learnedFillIn: number
+  learnedFillInAllWords: number
   // Words answered incorrectly/left incomplete on a Điền Từ submit — the "Điền Từ
   // Chưa Xong" review pool for this level, mirroring unknownCount/unknownResolvedCount
   // above but keyed off the mode='fill_in' progress row instead of 'flashcard'.
@@ -274,6 +276,8 @@ export default function ReviewDictionaryPage() {
           const unknownResolvedCount = unknownByLevel[level]?.resolved || 0
           const knownFlashcard = learnedFlashcard - unknownCount
           const learnedFillIn = Math.min(progressByLevelMode[level]?.['fill_in'] || 0, knownFlashcard)
+          const learnedMatchingAllWords = Math.min(progressByLevelMode[level]?.['matching_all_words'] || 0, total)
+          const learnedFillInAllWords = Math.min(progressByLevelMode[level]?.['fill_in_all_words'] || 0, total)
           const fillInUnknownCount = Math.min(fillInUnknownByLevel[level]?.count || 0, learnedFillIn)
           const fillInUnknownResolvedCount = fillInUnknownByLevel[level]?.resolved || 0
           return {
@@ -283,7 +287,9 @@ export default function ReviewDictionaryPage() {
             knownFlashcard,
             unknownCount,
             unknownResolvedCount,
+            learnedMatchingAllWords,
             learnedFillIn,
+            learnedFillInAllWords,
             fillInUnknownCount,
             fillInUnknownResolvedCount,
           }
@@ -602,47 +608,56 @@ export default function ReviewDictionaryPage() {
   // `fillInDoneIds` (Điền Từ only): the words filled in correctly this submit — only
   // those are recorded as learned; wrong/unanswered ones stay in the remaining pool.
   // Returns whether the level is now fully complete in the active mode.
-  const persistProgressAdvance = async (fillInDoneIds?: string[]): Promise<boolean> => {
+  const persistProgressAdvance = async (
+    doneIds?: string[],
+    mode: StudyMode = activeMode,
+    poolIdsOverride?: string[]
+  ): Promise<boolean> => {
     if (!activeLevel || progressAdvancedRef.current) return levelFullyComplete
     progressAdvancedRef.current = true
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return false
+      const progressMode = poolIdsOverride ? `${mode}_all_words` : mode
 
       const { data: progress } = await supabase
         .from('dictionary_progress')
         .select('*')
         .eq('user_id', user.id)
         .eq('level', activeLevel)
-        .eq('mode', activeMode)
-        .single()
-
-      if (!progress) return false
+        .eq('mode', progressMode)
+        .maybeSingle()
 
       let newIndex: number
       let orderLength: number
-      if (activeMode === 'fill_in') {
-        const { data: flashcardProgress } = await supabase
-          .from('dictionary_progress')
-          .select('*')
-          .eq('user_id', user.id)
-          .eq('level', activeLevel)
-          .eq('mode', 'flashcard')
-          .maybeSingle()
+      if (mode === 'fill_in' || poolIdsOverride) {
+        const flashcardProgress = poolIdsOverride
+          ? null
+          : (await supabase
+              .from('dictionary_progress')
+              .select('*')
+              .eq('user_id', user.id)
+              .eq('level', activeLevel)
+              .eq('mode', 'flashcard')
+              .maybeSingle()).data
+        const poolIds = poolIdsOverride ?? getKnownIds(flashcardProgress)
         const { wordOrder, currentIndex } = mergeCompletedWordOrder(
           progress,
-          getKnownIds(flashcardProgress),
-          fillInDoneIds ?? stageWords.map((w) => w.id)
+          poolIds,
+          doneIds ?? stageWords.map((w) => w.id)
         )
-        await supabase
+        const { data: upserted } = await supabase
           .from('dictionary_progress')
-          .update({ word_order: wordOrder, current_index: currentIndex, updated_at: new Date().toISOString() })
-          .eq('user_id', user.id)
-          .eq('level', activeLevel)
-          .eq('mode', 'fill_in')
-        newIndex = currentIndex
-        orderLength = wordOrder.length
+          .upsert(
+            { user_id: user.id, level: activeLevel, mode: progressMode, word_order: wordOrder, current_index: currentIndex, updated_at: new Date().toISOString() },
+            { onConflict: 'user_id,level,mode' }
+          )
+          .select('word_order, current_index')
+          .single()
+        newIndex = upserted?.current_index ?? currentIndex
+        orderLength = upserted?.word_order.length ?? wordOrder.length
       } else {
+        if (!progress) return false
         newIndex = Math.min(progress.current_index + stageWords.length, progress.word_order.length)
         orderLength = progress.word_order.length
         await supabase
@@ -650,7 +665,7 @@ export default function ReviewDictionaryPage() {
           .update({ current_index: newIndex, updated_at: new Date().toISOString() })
           .eq('user_id', user.id)
           .eq('level', activeLevel)
-          .eq('mode', activeMode)
+          .eq('mode', mode)
       }
 
       const fullyComplete = newIndex >= orderLength
@@ -659,7 +674,11 @@ export default function ReviewDictionaryPage() {
       setLevelInfos((prev) =>
         prev.map((l) =>
           l.level === activeLevel
-            ? activeMode === 'fill_in'
+            ? poolIdsOverride && mode === 'matching'
+              ? { ...l, learnedMatchingAllWords: newIndex }
+              : poolIdsOverride && mode === 'fill_in'
+              ? { ...l, learnedFillInAllWords: newIndex }
+              : mode === 'fill_in'
               ? { ...l, learnedFillIn: newIndex }
               : { ...l, learnedFlashcard: newIndex, knownFlashcard: newIndex - l.unknownCount }
             : l
@@ -802,7 +821,10 @@ export default function ReviewDictionaryPage() {
 
   const finishStage = async (fillInDoneIds?: string[]) => {
     if (allWordsReviewMode) {
-      setLevelFullyComplete(false)
+      const fullyComplete = activeMode === 'matching'
+        ? await persistProgressAdvance(stageWords.map((w) => w.id), 'matching', allWordsReviewIdsRef.current)
+        : false
+      setLevelFullyComplete(fullyComplete)
       setStep('complete')
       return
     }
@@ -822,7 +844,9 @@ export default function ReviewDictionaryPage() {
   // completing, it just gets queued for "Điền Từ Chưa Xong" review later.
   const handleFillInSubmit = async (result: FillInResult) => {
     if (allWordsReviewMode) {
-      setLevelFullyComplete(false)
+      if (result.correctIds.length > 0) {
+        await persistProgressAdvance(result.correctIds, 'fill_in', allWordsReviewIdsRef.current)
+      }
       setStep('complete')
       return
     }
@@ -1146,6 +1170,7 @@ export default function ReviewDictionaryPage() {
   }
 
   const info = levelInfos.find((l) => l.level === pendingLevel)
+  const modeSelectInfo = levelInfos.find((l) => l.level === modeSelectLevel)
   const learnedFlashcard = info?.learnedFlashcard ?? 0
   const knownFlashcard = info?.knownFlashcard ?? 0
   const unknownCount = info?.unknownCount ?? 0
@@ -1497,7 +1522,10 @@ export default function ReviewDictionaryPage() {
                   <span>
                     <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
                     <span className="block text-[11px] text-slate-400 font-semibold">
-                      Dùng mọi từ trong cấp độ cho Nối Từ/Điền Từ, không cần học Flashcard trước; không lưu tiến độ.
+                      Dùng mọi từ trong cấp độ cho Nối Từ/Điền Từ, không cần học Flashcard trước. Chỉ từ trả lời đúng mới được tính vào tiến độ tương ứng.
+                    </span>
+                    <span className="block text-[11px] text-slate-500 font-bold">
+                      Đúng trong ôn toàn bộ — Nối Từ: {modeSelectInfo?.learnedMatchingAllWords ?? 0}/{modeSelectInfo?.total ?? 0} · Điền Từ: {modeSelectInfo?.learnedFillInAllWords ?? 0}/{modeSelectInfo?.total ?? 0}
                     </span>
                   </span>
                 </label>

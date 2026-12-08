@@ -1861,11 +1861,18 @@ The review-mode toggle on `/review-dictionary`, `/full-dictionary`,
 `/tocfl-dictionary`, `/textbook`, `/vocabulary-by-topic`, and `/custom-topics`
 lets users choose Nối Từ or Điền Từ from the entire selected level/lesson/topic,
 without requiring prior Flashcard study. It also applies to multi-topic review on the
-last two pages. All-word sessions are randomized, stage-sized review sessions and do
-not update learned progress or Điền Từ retry pools; keep them on the existing
-`reviewMode` completion path (and retain the dedicated no-write guard in Điền Từ).
+last two pages. These are randomized, stage-sized review sessions: **only words
+actually matched or correctly filled are added to that mode’s learned progress**;
+wrong/unanswered Fill-in rows do not advance it. All-word results are saved in
+separate `matching_all_words` and `fill_in_all_words` progress rows, reconciled against
+the full level/lesson/topic pool. This preserves the regular Flashcard-gated progress
+and retry pools, and keeps all-word progress visible after reloading. On
+`/review-dictionary`, all-word Matching and Fill-in also use these separate mode rows
+instead of increasing Flashcard progress. Group review splits correct results back
+into each word’s own topic progress. Keep these sessions on the `reviewMode`
+completion path so they do not chain into another mode.
 The calendar/day exercise pages already use the selected day’s vocabulary directly and
-do not have this Flashcard-gated pool, so they do not need this toggle.
+do not need this toggle.
 
 ---
 

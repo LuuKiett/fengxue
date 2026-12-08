@@ -65,6 +65,8 @@ interface TopicInfo {
   unknownResolvedCount: number
   learnedMatching: number
   learnedFillIn: number
+  learnedMatchingAllWords: number
+  learnedFillInAllWords: number
   // Words answered incorrectly/left incomplete on a Điền Từ submit — the "Điền Từ
   // Chưa Xong" retry pool for this topic, read off the mode='fill_in' progress row's
   // unknown_word_ids/unknown_resolved_count (migration 0021). Unrelated to
@@ -228,11 +230,11 @@ export default function CustomTopicsPage() {
   const [learnStyleMode, setLearnStyleMode] = useState<StudyMode>('flashcard')
   // Mode chosen for the topic currently being set up/studied.
   const [activeMode, setActiveMode] = useState<StudyMode>('flashcard')
-  // True when the current/pending flashcard session is a review of already-learned
-  // words (picked via the "Ôn Tập Từ Đã Học" option) rather than new words — review
-  // sessions never advance `topic_vocabulary_progress` and never chain into Nối Từ.
+  // True when the session is a review draw rather than a new-words stage. Ordinary
+  // learned-word reviews don't advance progress; all-word reviews record correct answers.
   const [reviewMode, setReviewMode] = useState(false)
   const [allWordsReviewMode, setAllWordsReviewMode] = useState(false)
+  const allWordsReviewIdsRef = useRef<string[]>([])
   // True only for a "Điền Từ Chưa Xong" dead-end retry-review session (words answered
   // incorrectly/left incomplete on a past Điền Từ submit) — distinct from reviewMode's
   // existing "already correctly completed" review, which reviewMode alone already
@@ -369,6 +371,8 @@ export default function CustomTopicsPage() {
           const knownFlashcard = learnedFlashcard - unknownCount
           const learnedMatching = Math.min(progressByTopicMode[topicKey]?.['matching'] || 0, knownFlashcard)
           const learnedFillIn = Math.min(progressByTopicMode[topicKey]?.['fill_in'] || 0, learnedFlashcard)
+          const learnedMatchingAllWords = Math.min(progressByTopicMode[topicKey]?.['matching_all_words'] || 0, total)
+          const learnedFillInAllWords = Math.min(progressByTopicMode[topicKey]?.['fill_in_all_words'] || 0, total)
           const fillInUnknownCount = Math.min(fillInUnknownByTopic[topicKey]?.count || 0, learnedFillIn)
           const fillInUnknownResolvedCount = fillInUnknownByTopic[topicKey]?.resolved || 0
           return {
@@ -384,6 +388,8 @@ export default function CustomTopicsPage() {
             unknownResolvedCount,
             learnedMatching,
             learnedFillIn,
+            learnedMatchingAllWords,
+            learnedFillInAllWords,
             fillInUnknownCount,
             fillInUnknownResolvedCount,
           }
@@ -489,7 +495,7 @@ export default function CustomTopicsPage() {
     setTopicInfos((prev) => prev.filter((t) => t.topicKey !== topicKey))
   }
 
-  async function fetchProgressRow(userId: string, topicKey: string, mode: StudyMode): Promise<ProgressRow | null> {
+  async function fetchProgressRow(userId: string, topicKey: string, mode: string): Promise<ProgressRow | null> {
     const { data } = await supabase
       .from('custom_topic_progress')
       .select('word_order, current_index, unknown_word_ids')
@@ -558,6 +564,7 @@ export default function CustomTopicsPage() {
         )
         const allIds = allWords.map((w) => w.id)
         if (allIds.length === 0) { setLoading(false); return }
+        allWordsReviewIdsRef.current = allIds
         await loadStage(topicKey, mode, shuffleArray(allIds), 0, allIds.length, size)
       } else if (isReview || isUnknownReview) {
         const progress = await fetchProgressRow(user.id, topicKey, mode)
@@ -747,12 +754,13 @@ export default function CustomTopicsPage() {
 
   // `doneIds` (Matching/Điền Từ only): the words actually completed this session —
   // every stage word for Matching, only the correctly-filled ones for Điền Từ.
-  const persistProgressAdvance = async (mode: StudyMode, topicKey: string, count: number, doneIds?: string[]): Promise<boolean> => {
+  const persistProgressAdvance = async (mode: StudyMode, topicKey: string, count: number, doneIds?: string[], allWordsPoolIds?: string[]): Promise<boolean> => {
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return false
 
-      const progress = await fetchProgressRow(user.id, topicKey, mode)
+      const progressMode = allWordsPoolIds ? `${mode}_all_words` : mode
+      const progress = await fetchProgressRow(user.id, topicKey, progressMode)
 
       let finalIndex = 0
       let finalOrderLength = 0
@@ -799,17 +807,18 @@ export default function CustomTopicsPage() {
         // word_order already held — a 2nd+ Flashcard->Nối Từ->Điền Từ chain batch's
         // words are never in an older, already-consumed row (same fix as /textbook,
         // see KNOWLEDGE.md "progress silently not saved on the 2nd+ chain batch").
-        const parentProgress = await fetchProgressRow(user.id, topicKey, 'flashcard')
+        const parentProgress = allWordsPoolIds ? null : await fetchProgressRow(user.id, topicKey, 'flashcard')
+        const poolIds = allWordsPoolIds ?? getModePoolIds(parentProgress, mode)
         const { wordOrder, currentIndex } = mergeCompletedWordOrder(
           progress,
-          getModePoolIds(parentProgress, mode),
+          poolIds,
           doneIds ?? stageWords.map((w) => w.id)
         )
 
         const { data: upserted } = await supabase
           .from('custom_topic_progress')
           .upsert(
-            { user_id: user.id, topic_id: topicKey, mode, word_order: wordOrder, current_index: currentIndex, updated_at: new Date().toISOString() },
+            { user_id: user.id, topic_id: topicKey, mode: progressMode, word_order: wordOrder, current_index: currentIndex, updated_at: new Date().toISOString() },
             { onConflict: 'user_id,topic_id,mode' }
           )
           .select('word_order, current_index')
@@ -825,6 +834,8 @@ export default function CustomTopicsPage() {
         prev.map((t) => {
           if (t.topicKey !== topicKey) return t
           if (mode === 'flashcard') return { ...t, learnedFlashcard: finalIndex, knownFlashcard: finalIndex - t.unknownCount }
+          if (allWordsPoolIds && mode === 'matching') return { ...t, learnedMatchingAllWords: finalIndex }
+          if (allWordsPoolIds && mode === 'fill_in') return { ...t, learnedFillInAllWords: finalIndex }
           if (mode === 'matching') return { ...t, learnedMatching: finalIndex }
           return { ...t, learnedFillIn: finalIndex }
         })
@@ -956,13 +967,13 @@ export default function CustomTopicsPage() {
 
     if (reviewMode) {
       if (groupSessionActive) {
-        if (!allWordsReviewMode) {
-          try {
-            await persistGroupResult('matching', stageWords.map((w) => w.id), [])
-          } catch (err) {
-            console.error('Lỗi khi lưu tiến độ ôn tập nhóm:', err)
-          }
+        try {
+          await persistGroupResult('matching', stageWords.map((w) => w.id), [], allWordsReviewMode)
+        } catch (err) {
+          console.error('Lỗi khi lưu tiến độ ôn tập nhóm:', err)
         }
+      } else if (allWordsReviewMode) {
+        await persistProgressAdvance('matching', activeTopicKey, 0, stageWords.map((w) => w.id), allWordsReviewIdsRef.current)
       }
       setTopicFullyComplete(false)
       setStep('complete')
@@ -1016,7 +1027,7 @@ export default function CustomTopicsPage() {
   // Group sessions span several topics: split this session's results by each word's
   // own topic and save them into that topic's matching/fill_in progress (+ the fill_in
   // "Điền Từ Chưa Xong" pool), exactly like a single-topic session would.
-  const persistGroupResult = async (mode: 'matching' | 'fill_in', correctIds: string[], incorrectIds: string[]) => {
+  const persistGroupResult = async (mode: 'matching' | 'fill_in', correctIds: string[], incorrectIds: string[], allWordsPool = false) => {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
     const wordTopic = groupWordTopicRef.current
@@ -1025,8 +1036,17 @@ export default function CustomTopicsPage() {
       const correct = correctIds.filter((id) => wordTopic[id] === topicKey)
       const incorrect = incorrectIds.filter((id) => wordTopic[id] === topicKey)
       // Upserts the row (creating it if needed) before the unknown-pool update below.
-      await persistProgressAdvance(mode, topicKey, 0, correct)
-      if (mode !== 'fill_in') continue
+      const allWordsPoolIds = allWordsPool && correct.length > 0
+        ? (await fetchAllRows<{ id: string }>((from, to) =>
+            supabase
+              .from('custom_topic_words')
+              .select('id')
+              .eq('topic_id', topicKey)
+              .range(from, to)
+          )).map((w) => w.id)
+        : undefined
+      if (correct.length > 0) await persistProgressAdvance(mode, topicKey, 0, correct, allWordsPoolIds)
+      if (mode !== 'fill_in' || allWordsPool) continue
 
       const { data: row } = await supabase
         .from('custom_topic_progress')
@@ -1053,21 +1073,27 @@ export default function CustomTopicsPage() {
   const handleFillInSubmit = async (result: FillInResult) => {
     if (!activeTopicKey) return
 
-    if (allWordsReviewMode) {
-      setTopicFullyComplete(false)
-      setStep('complete')
-      return
-    }
-
     if (groupSessionActive) {
       if (progressAdvancedRef.current) return
       progressAdvancedRef.current = true
       try {
-        await persistGroupResult('fill_in', result.correctIds, result.incorrectIds)
+        await persistGroupResult('fill_in', result.correctIds, result.incorrectIds, allWordsReviewMode)
       } catch (err) {
         console.error('Lỗi khi lưu tiến độ ôn tập nhóm:', err)
       }
       setTopicFullyComplete(false)
+      setStep('complete')
+      progressAdvancedRef.current = false
+      return
+    }
+
+    if (allWordsReviewMode) {
+      if (progressAdvancedRef.current) return
+      progressAdvancedRef.current = true
+      const fullyComplete = result.correctIds.length > 0
+        ? await persistProgressAdvance('fill_in', activeTopicKey, 0, result.correctIds, allWordsReviewIdsRef.current)
+        : false
+      setTopicFullyComplete(fullyComplete)
       setStep('complete')
       progressAdvancedRef.current = false
       return
@@ -1387,7 +1413,7 @@ export default function CustomTopicsPage() {
                   </h4>
                   <p className="text-xs text-slate-500 font-semibold">
                     {groupAllWordsReviewMode
-                      ? `Ôn tập ngẫu nhiên toàn bộ từ trong ${selectedGroupTopics.length} chủ đề đã chọn; không thay đổi tiến độ.`
+                      ? `Ôn tập ngẫu nhiên toàn bộ từ trong ${selectedGroupTopics.length} chủ đề; tiến độ Nối Từ/Điền Từ tăng theo câu trả lời đúng.`
                       : `Chọn số từ muốn ôn tập ngẫu nhiên trong số các từ đã học bằng Flashcard ở ${selectedGroupTopics.length} chủ đề đã chọn.`}
                   </p>
                 </div>
@@ -1546,7 +1572,7 @@ export default function CustomTopicsPage() {
                 <span className="min-w-0">
                   <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
                   <span className="block text-[11px] text-slate-400 font-semibold">
-                    Cho phép Nối Từ/Điền Từ dùng toàn bộ từ trong chủ đề, không cần học Flashcard trước; không thay đổi tiến độ.
+                    Cho phép Nối Từ/Điền Từ dùng toàn bộ từ trong chủ đề, không cần học Flashcard trước. Chỉ từ trả lời đúng mới được tính vào tiến độ tương ứng.
                   </span>
                 </span>
               </label>
@@ -1555,8 +1581,14 @@ export default function CustomTopicsPage() {
                 {(['flashcard', 'matching', 'fill_in'] as StudyMode[]).map((m) => {
                   const meta = MODE_META[m]
                   const Icon = meta.icon
-                  const learned = modeLearnedCount(modeSelectInfo, m)
-                  const poolTotal = modePoolTotal(modeSelectInfo, m)
+                  const learned = allWordsReviewMode && m === 'matching'
+                    ? modeSelectInfo.learnedMatchingAllWords
+                    : allWordsReviewMode && m === 'fill_in'
+                    ? modeSelectInfo.learnedFillInAllWords
+                    : modeLearnedCount(modeSelectInfo, m)
+                  const poolTotal = allWordsReviewMode && m !== 'flashcard'
+                    ? modeSelectInfo.total
+                    : modePoolTotal(modeSelectInfo, m)
                   const pct = poolTotal ? (learned / poolTotal) * 100 : 0
                   return (
                     <button
@@ -1905,7 +1937,7 @@ export default function CustomTopicsPage() {
                       : unknownReviewMode
                       ? 'Ôn lại các từ bạn đã đánh dấu "Không Biết" — chọn Biết để từ đó không hiện lại nữa.'
                       : allWordsReviewMode
-                      ? `Ôn tập toàn bộ ${info?.total ?? 0} từ trong chủ đề này; không thay đổi tiến độ học.`
+                      ? `Ôn tập toàn bộ ${info?.total ?? 0} từ trong chủ đề này; chỉ từ trả lời đúng mới được tính vào tiến độ.`
                       : reviewMode
                       ? `Chọn số từ muốn ôn tập lại trong số các từ bạn đã ${MODE_VERB[activeMode]} xong.`
                       : activeMode === 'flashcard'
@@ -2237,7 +2269,7 @@ export default function CustomTopicsPage() {
                   <span>
                     <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
                     <span className="block text-[11px] text-slate-400 font-semibold">
-                      Dùng mọi từ của chủ đề đã chọn cho Nối Từ/Điền Từ, không cần Flashcard; không lưu tiến độ.
+                      Dùng mọi từ của chủ đề đã chọn cho Nối Từ/Điền Từ, không cần Flashcard; chỉ từ trả lời đúng mới được tính vào tiến độ tương ứng.
                     </span>
                   </span>
                 </label>

@@ -66,6 +66,8 @@ interface LessonInfo {
   unknownResolvedCount: number
   learnedMatching: number
   learnedFillIn: number
+  learnedMatchingAllWords: number
+  learnedFillInAllWords: number
   // Words answered incorrectly/left incomplete on a Điền Từ submit — the "Điền Từ
   // Chưa Xong" retry pool for this lesson, read off the mode='fill_in' progress row's
   // own unknown_word_ids/unknown_resolved_count (same columns as flashcard's Biết/
@@ -207,6 +209,7 @@ export default function TextbookPage() {
   const [activeMode, setActiveMode] = useState<StudyMode>('flashcard')
   const [reviewMode, setReviewMode] = useState(false)
   const [allWordsReviewMode, setAllWordsReviewMode] = useState(false)
+  const allWordsReviewIdsRef = useRef<string[]>([])
   // True when the current/pending review session is drilling a "chưa biết"/"chưa
   // xong" retry pool (via "Học Từ Không Biết" for flashcard, or "Điền Từ Chưa Xong"
   // for fill_in) rather than a normal "already learned" review — always paired with
@@ -314,6 +317,8 @@ export default function TextbookPage() {
           const knownFlashcard = learnedFlashcard - unknownCount
           const learnedMatching = Math.min(progressByLessonMode[l.lessonId]?.['matching'] || 0, knownFlashcard)
           const learnedFillIn = Math.min(progressByLessonMode[l.lessonId]?.['fill_in'] || 0, learnedFlashcard)
+          const learnedMatchingAllWords = Math.min(progressByLessonMode[l.lessonId]?.['matching_all_words'] || 0, total)
+          const learnedFillInAllWords = Math.min(progressByLessonMode[l.lessonId]?.['fill_in_all_words'] || 0, total)
           const fillInUnknownCount = Math.min(fillInUnknownByLesson[l.lessonId]?.count || 0, learnedFillIn)
           const fillInUnknownResolvedCount = fillInUnknownByLesson[l.lessonId]?.resolved || 0
           return {
@@ -328,6 +333,8 @@ export default function TextbookPage() {
             unknownResolvedCount,
             learnedMatching,
             learnedFillIn,
+            learnedMatchingAllWords,
+            learnedFillInAllWords,
             fillInUnknownCount,
             fillInUnknownResolvedCount,
           }
@@ -422,6 +429,7 @@ export default function TextbookPage() {
         )
         const allIds = allWords.map((w) => w.id)
         if (allIds.length === 0) { setLoading(false); return }
+        allWordsReviewIdsRef.current = allIds
         await loadStage(lessonId, mode, shuffleArray(allIds), 0, allIds.length, size)
       } else if (isReview) {
         const progress = await fetchProgressRow(user.id, lessonId, mode)
@@ -614,17 +622,18 @@ export default function TextbookPage() {
 
   // `doneIds` (Matching/Điền Từ only): the words actually completed this session —
   // every stage word for Matching, only the correctly-filled ones for Điền Từ.
-  const persistProgressAdvance = async (mode: StudyMode, lessonId: number, count: number, doneIds?: string[]): Promise<boolean> => {
+  const persistProgressAdvance = async (mode: StudyMode, lessonId: number, count: number, doneIds?: string[], allWordsPoolIds?: string[]): Promise<boolean> => {
     try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) return false
+      const progressMode = allWordsPoolIds ? `${mode}_all_words` : mode
 
       const { data: progress } = await supabase
         .from('textbook_vocab_progress')
         .select('word_order, current_index')
         .eq('user_id', user.id)
         .eq('lesson_id', lessonId)
-        .eq('mode', mode)
+        .eq('mode', progressMode)
         .maybeSingle()
 
       let finalIndex = 0
@@ -681,17 +690,18 @@ export default function TextbookPage() {
         // discarded every chain batch after the first (confirmed against live DB data
         // — see KNOWLEDGE.md's "Điền Từ/Nối Từ progress not saving on later chain
         // batches" note).
-        const parentProgress = await fetchProgressRow(user.id, lessonId, 'flashcard')
+        const parentProgress = allWordsPoolIds ? null : await fetchProgressRow(user.id, lessonId, 'flashcard')
+        const poolIds = allWordsPoolIds ?? getModePoolIds(parentProgress, mode)
         const { wordOrder, currentIndex } = mergeCompletedWordOrder(
           progress,
-          getModePoolIds(parentProgress, mode),
+          poolIds,
           doneIds ?? stageWords.map((w) => w.id)
         )
 
         const { data: upserted } = await supabase
           .from('textbook_vocab_progress')
           .upsert(
-            { user_id: user.id, lesson_id: lessonId, mode, word_order: wordOrder, current_index: currentIndex, updated_at: new Date().toISOString() },
+            { user_id: user.id, lesson_id: lessonId, mode: progressMode, word_order: wordOrder, current_index: currentIndex, updated_at: new Date().toISOString() },
             { onConflict: 'user_id,lesson_id,mode' }
           )
           .select('word_order, current_index')
@@ -707,6 +717,8 @@ export default function TextbookPage() {
         prev.map((l) => {
           if (l.lessonId !== lessonId) return l
           if (mode === 'flashcard') return { ...l, learnedFlashcard: finalIndex, knownFlashcard: finalIndex - l.unknownCount }
+          if (allWordsPoolIds && mode === 'matching') return { ...l, learnedMatchingAllWords: finalIndex }
+          if (allWordsPoolIds && mode === 'fill_in') return { ...l, learnedFillInAllWords: finalIndex }
           if (mode === 'matching') return { ...l, learnedMatching: finalIndex }
           return { ...l, learnedFillIn: finalIndex }
         })
@@ -833,7 +845,10 @@ export default function TextbookPage() {
     progressAdvancedRef.current = true
 
     if (reviewMode) {
-      setLessonFullyComplete(false)
+      const fullyComplete = allWordsReviewMode
+        ? await persistProgressAdvance('matching', selectedLessonId, 0, stageWords.map((w) => w.id), allWordsReviewIdsRef.current)
+        : false
+      setLessonFullyComplete(fullyComplete)
       setStep('complete')
       progressAdvancedRef.current = false
       return
@@ -893,8 +908,14 @@ export default function TextbookPage() {
     if (!selectedLessonId) return
 
     if (allWordsReviewMode) {
-      setLessonFullyComplete(false)
+      if (progressAdvancedRef.current) return
+      progressAdvancedRef.current = true
+      const fullyComplete = result.correctIds.length > 0
+        ? await persistProgressAdvance('fill_in', selectedLessonId, 0, result.correctIds, allWordsReviewIdsRef.current)
+        : false
+      setLessonFullyComplete(fullyComplete)
       setStep('complete')
+      progressAdvancedRef.current = false
       return
     }
 
@@ -1486,7 +1507,7 @@ export default function TextbookPage() {
                 <span className="min-w-0">
                   <span className="block font-black text-slate-700 text-sm">Ôn Tập Toàn Bộ</span>
                   <span className="block text-[11px] text-slate-400 font-semibold">
-                    Cho phép Nối Từ/Điền Từ dùng toàn bộ từ trong bài, không cần học Flashcard trước; không thay đổi tiến độ.
+                    Cho phép Nối Từ/Điền Từ dùng toàn bộ từ trong bài, không cần học Flashcard trước. Chỉ từ trả lời đúng mới được tính vào tiến độ tương ứng.
                   </span>
                 </span>
               </label>
@@ -1496,8 +1517,18 @@ export default function TextbookPage() {
                 {(['flashcard', 'matching', 'fill_in'] as StudyMode[]).map((m) => {
                   const meta = MODE_META[m]
                   const Icon = meta.icon
-                  const learned = currentInfo ? modeLearnedCount(currentInfo, m) : 0
-                  const poolTotal = currentInfo ? modePoolTotal(currentInfo, m) : 0
+                  const learned = currentInfo
+                    ? allWordsReviewMode && m === 'matching'
+                      ? currentInfo.learnedMatchingAllWords
+                      : allWordsReviewMode && m === 'fill_in'
+                      ? currentInfo.learnedFillInAllWords
+                      : modeLearnedCount(currentInfo, m)
+                    : 0
+                  const poolTotal = currentInfo
+                    ? allWordsReviewMode && m !== 'flashcard'
+                      ? currentInfo.total
+                      : modePoolTotal(currentInfo, m)
+                    : 0
                   const pct = poolTotal ? (learned / poolTotal) * 100 : 0
                   return (
                     <button
